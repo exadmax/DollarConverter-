@@ -54,15 +54,18 @@ class _B3ScreenState extends State<B3Screen> {
             ListTile(
               title: Text('${entry.value.name} (${entry.key})'),
               subtitle: Text(
-                'R\$ ${(_prices[entry.key] ?? entry.value.price).toStringAsFixed(2)} · '
-                'Rendimento semanal: ${entry.value.weeklyReturn.toStringAsFixed(2)}%',
+                _prices[entry.key] == null
+                    ? 'Cotação indisponível'
+                    : 'R\$ ${_prices[entry.key]!.toStringAsFixed(2)}',
               ),
               trailing: IconButton(
                 icon: Icon(
                   _watched.contains(entry.key) ? Icons.star : Icons.star_border,
                   color: _watched.contains(entry.key) ? Colors.amber : null,
                 ),
-                tooltip: _watched.contains(entry.key) ? 'Remover da watchlist' : 'Adicionar à watchlist',
+                tooltip: _watched.contains(entry.key)
+                    ? 'Remover da watchlist'
+                    : 'Adicionar à watchlist',
                 onPressed: () => _toggle(entry.key),
               ),
             ),

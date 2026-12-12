@@ -172,3 +172,8 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Dados e segredos locais do piloto InvestWatch
+investwatch-alerts.sqlite3*
+private_key.pem
+public_key.pem
