@@ -1,3 +1,7 @@
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+import os
+
 import requests
 
 # Currency code to display name mapping
@@ -26,19 +30,45 @@ CURRENCY_HISTORY_BRL = {
 }
 
 
-def get_exchange_rate(origem: str, destino: str) -> float:
-    """Return the exchange rate from origem to destino using AwesomeAPI."""
+def _exchange_record(origem: str, destino: str, *, api_key: str | None = None) -> dict:
+    """Fetch the provider record without offline or derived-rate fallbacks."""
     url = f"https://economia.awesomeapi.com.br/json/last/{origem}-{destino}"
     try:
-        response = requests.get(url, timeout=10)
+        if api_key:
+            response = requests.get(url, timeout=10, headers={"x-api-key": api_key}, allow_redirects=False)
+        else:
+            response = requests.get(url, timeout=10)
         response.raise_for_status()
         data = response.json()
     except requests.RequestException as exc:
         raise ConnectionError("API de cotações indisponível") from exc
     key = f"{origem}{destino}"
-    if key not in data:
+    if not isinstance(data, dict) or not isinstance(data.get(key), dict):
         raise ValueError("Par de moedas inválido")
-    return float(data[key]["bid"])
+    return data[key]
+
+
+def get_exchange_rate(origem: str, destino: str) -> float:
+    """Return the exchange rate from origem to destino using AwesomeAPI."""
+    return float(_exchange_record(origem, destino)["bid"])
+
+
+def fetch_observed_currency_price_brl(code: str) -> tuple[Decimal, datetime]:
+    """Fetch a direct, real BRL quote and its provider timestamp for alerting."""
+    if code not in ("USD", "EUR", "JPY"):
+        raise ValueError("Moeda indisponível para alertas")
+    data = _exchange_record(code, "BRL", api_key=os.environ.get("INVESTWATCH_AWESOMEAPI_KEY"))
+    try:
+        raw_price = str(data["bid"])
+        if len(raw_price) > 40:
+            raise ValueError("Preço inválido")
+        price = Decimal(raw_price)
+        observed_at = datetime.fromtimestamp(int(data["timestamp"]), timezone.utc)
+    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError, OSError) as exc:
+        raise ValueError("Cotação sem preço ou horário válido") from exc
+    if not price.is_finite() or not Decimal("0.00000001") <= price <= 1_000_000_000:
+        raise ValueError("Preço inválido")
+    return price, observed_at
 
 
 def convert(value: float, origem: str, destino: str, rate: float | None = None) -> float:

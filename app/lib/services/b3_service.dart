@@ -1,7 +1,9 @@
 import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 
 import '../models/market_data.dart';
+import '../models/quote_snapshot.dart';
 
 /// Fetches B3 stock, US stock and market index quotes from brapi.dev,
 /// with offline fallback for known tickers. The returned price is in
@@ -20,9 +22,15 @@ class B3Service {
   /// Fetch the live BRL price for [ticker] (a B3 ticker or an index
   /// like `^BVSP`, `IFIX`, `^GSPC`). Throws if the request fails or the
   /// ticker is unknown to the API.
-  Future<double> fetchPriceBrl(String ticker) async {
-    final uri = Uri.parse(
-      '$_baseUrl/$ticker?range=1d&interval=1d&fundamental=false&dividends=false&token=$_token',
+  Future<QuoteSnapshot> fetchQuote(String ticker) async {
+    final uri = Uri.parse('$_baseUrl/${Uri.encodeComponent(ticker)}').replace(
+      queryParameters: {
+        'range': '1d',
+        'interval': '1d',
+        'fundamental': 'false',
+        'dividends': 'false',
+        'token': _token,
+      },
     );
     late final http.Response response;
     try {
@@ -38,12 +46,25 @@ class B3Service {
     if (results == null || results.isEmpty) {
       throw Exception('Ticker inválido');
     }
-    final price = results.first['regularMarketPrice'];
-    if (price == null) {
-      throw Exception('Preço não disponível');
-    }
-    return (price as num).toDouble();
+    final record = results.first as Map<String, dynamic>;
+    final price = QuoteSnapshot.finiteNumber(record['regularMarketPrice']);
+    if (price == null || price <= 0) throw Exception('Preço não disponível');
+    final rawTime = record['regularMarketTime'];
+    final observedAt =
+        QuoteSnapshot.epochSeconds(rawTime) ??
+        DateTime.tryParse(rawTime?.toString() ?? '');
+    return QuoteSnapshot(
+      value: price,
+      source: 'brapi',
+      observedAt: observedAt,
+      changePercent: QuoteSnapshot.finiteNumber(
+        record['regularMarketChangePercent'],
+      ),
+    );
   }
+
+  Future<double> fetchPriceBrl(String ticker) async =>
+      (await fetchQuote(ticker)).value;
 
   /// Latest price for a known B3/US [ticker] or market index, falling
   /// back to the offline table on failure. For unknown tickers
@@ -64,9 +85,9 @@ class B3Service {
     final result = <String, double>{};
     for (final t in tickers) {
       try {
-        result[t] = await getPriceBrl(t);
+        result[t] = await fetchPriceBrl(t);
       } catch (_) {
-        // Skip tickers that cannot be priced at all (unknown + offline).
+        // Do not show illustrative prices as if the provider returned them.
       }
     }
     return result;

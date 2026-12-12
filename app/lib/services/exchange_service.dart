@@ -1,7 +1,9 @@
 import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 
 import '../models/market_data.dart';
+import '../models/quote_snapshot.dart';
 
 /// Thrown when the quote API cannot be reached (network/HTTP failure).
 class QuoteApiException implements Exception {
@@ -24,13 +26,19 @@ class InvalidPairException implements Exception {
 class ExchangeService {
   static const _baseUrl = 'https://economia.awesomeapi.com.br/json/last';
 
-  Future<double> getExchangeRate(String origem, String destino) async {
+  Future<QuoteSnapshot> fetchQuote(String origem, String destino) async {
+    if (origem == destino) {
+      return const QuoteSnapshot(value: 1, source: 'Mesma moeda');
+    }
     final uri = Uri.parse('$_baseUrl/$origem-$destino');
     late final http.Response response;
     try {
       response = await http.get(uri).timeout(const Duration(seconds: 10));
     } catch (e) {
       throw QuoteApiException('API de cotações indisponível');
+    }
+    if (response.statusCode == 404) {
+      throw InvalidPairException('Par de moedas inválido');
     }
     if (response.statusCode != 200) {
       throw QuoteApiException('API de cotações indisponível');
@@ -40,26 +48,44 @@ class ExchangeService {
     if (!data.containsKey(key)) {
       throw InvalidPairException('Par de moedas inválido');
     }
-    return double.parse(data[key]['bid'] as String);
+    final record = data[key] as Map<String, dynamic>;
+    final bid = QuoteSnapshot.finiteNumber(record['bid']);
+    if (bid == null || bid <= 0) {
+      throw QuoteApiException('Cotação inválida');
+    }
+    return QuoteSnapshot(
+      value: bid,
+      source: 'AwesomeAPI',
+      observedAt: QuoteSnapshot.epochSeconds(record['timestamp']),
+      changePercent: QuoteSnapshot.finiteNumber(record['pctChange']),
+    );
   }
 
-  /// Convert [value] from [origem] to [destino]. When converting to BRL
-  /// and a direct pair is unavailable, falls back through USD.
-  Future<double> convert(double value, String origem, String destino) async {
-    double rate;
+  Future<double> getExchangeRate(String origem, String destino) async =>
+      (await fetchQuote(origem, destino)).value;
+
+  Future<QuoteSnapshot> getConversionQuote(
+    String origem,
+    String destino,
+  ) async {
     try {
-      rate = await getExchangeRate(origem, destino);
+      return await fetchQuote(origem, destino);
     } on InvalidPairException {
-      if (destino == 'BRL' && origem != 'BRL') {
-        final usdRate = await getExchangeRate(origem, 'USD');
-        final brlRate = await getExchangeRate('USD', 'BRL');
-        rate = usdRate * brlRate;
-      } else {
-        rethrow;
-      }
+      if (destino != 'BRL' || origem == 'BRL' || origem == 'USD') rethrow;
+      final first = await fetchQuote(origem, 'USD');
+      final second = await fetchQuote('USD', 'BRL');
+      final a = first.observedAt;
+      final b = second.observedAt;
+      return QuoteSnapshot(
+        value: first.value * second.value,
+        source: 'AwesomeAPI via USD',
+        observedAt: a == null || b == null ? null : (a.isBefore(b) ? a : b),
+      );
     }
-    return value * rate;
   }
+
+  Future<double> convert(double value, String origem, String destino) async =>
+      value * (await getConversionQuote(origem, destino)).value;
 
   /// Latest BRL price of [code]. Falls back to the last known offline
   /// value if the API is unreachable or the pair is invalid.
@@ -74,7 +100,9 @@ class ExchangeService {
     }
   }
 
-  Future<Map<String, double>> getAllCurrencyPricesBrl(List<String> codes) async {
+  Future<Map<String, double>> getAllCurrencyPricesBrl(
+    List<String> codes,
+  ) async {
     final result = <String, double>{};
     for (final code in codes) {
       result[code] = await getCurrencyPriceBrl(code);

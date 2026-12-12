@@ -10,10 +10,10 @@
 
 Este repositório reúne duas aplicações independentes que compartilham a mesma ideia: acompanhar cotações de moedas/criptomoedas e ações da B3, converter valores e simular metas de lucro semanal.
 
-- **App Web (Flutter)** — em [`app/`](app/). Dashboard de observação (watchlist) de moedas, criptomoedas, o índice Ibovespa e ações da B3, com conversor e simulador. Não requer login: o usuário adiciona/remove itens da watchlist e as preferências ficam salvas no próprio navegador (localStorage). É publicado automaticamente no **GitHub Pages**.
+- **App Web (Flutter)** — em [`app/`](app/). Dashboard de observação (watchlist) de moedas, criptomoedas, o índice Ibovespa e ações da B3, com conversor e simulador. O monitor não requer login: o usuário adiciona/remove itens da watchlist e as preferências ficam salvas no próprio navegador (localStorage). É publicado automaticamente no **GitHub Pages**.
 - **App Desktop (Python)** — `standalone.py` + `core.py`, interface Tkinter (GUI) com fallback em modo texto (console).
 
-> A versão web em Flask (`web.py` + `templates/`) foi descontinuada e removida em favor do app Flutter, que roda inteiramente no navegador (sem servidor/backend) e pode ser hospedado como site estático.
+> A versão web em Flask (`web.py` + `templates/`) foi descontinuada e removida em favor do app Flutter, que pode ser hospedado como site estático. O modo monitor funciona sem backend próprio; a central de alertas conecta-se ao serviço Python opcional.
 
 ---
 
@@ -25,6 +25,9 @@ Este repositório reúne duas aplicações independentes que compartilham a mesm
 - **Persistência sem login**: a watchlist é salva no navegador do usuário (localStorage), sem conta nem servidor.
 - **Conversor de moedas**: mesma lógica de conversão do app original (fallback via USD para pares BRL indisponíveis).
 - **Simulador de lucro semanal**.
+- **Minha lista**: filtros de viagem/câmbio, cripto, B3 e EUA/índices; variação do provedor e horário original da cotação. Para as moedas do piloto, o sininho abre a criação de alerta.
+- **Meus alertas (piloto)**: USD/EUR/JPY, acima/abaixo de um preço-alvo, pausar/retomar e consultar disparos. Um valor opcional em moeda estrangeira aparece convertido para reais. O serviço Python é separado e opcional; [instruções do piloto](ALERTS_PILOT.md).
+- **Proventos**: agenda por ativo da sua lista B3, com dados reais para ativos cobertos pela API pública da brapi. A tela separa pagamentos futuros, histórico e ativos fora de cobertura.
 - **Valorização mensal**: gráfico de variação percentual de moedas e ações (dados ilustrativos offline).
 
 ### Origem dos dados
@@ -32,7 +35,7 @@ Os preços são buscados **diretamente do navegador**, sem servidor intermediár
 - Câmbio/cripto: [AwesomeAPI](https://docs.awesomeapi.com.br/api-de-moedas)
 - Ações B3 e Ibovespa: [brapi.dev](https://brapi.dev/)
 
-Quando uma API está indisponível, os itens conhecidos (moedas e ações padrão) caem para uma tabela offline ilustrativa embutida no app.
+Quando uma API falha, o monitor e o conversor usam apenas uma cotação real salva, com a data original, ou mostram “Indisponível”. A visualização de valorização mensal ainda usa dados ilustrativos, devidamente identificados. Não há alerta calculado com dados ilustrativos.
 
 ### Rodar localmente
 ```bash

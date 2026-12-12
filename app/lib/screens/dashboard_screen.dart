@@ -3,17 +3,22 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../models/market_data.dart';
+import '../models/quote_snapshot.dart';
+import '../services/alerts_service.dart';
 import '../services/b3_service.dart';
 import '../services/exchange_service.dart';
+import '../services/quote_cache.dart';
 import '../services/watchlist_service.dart';
 import '../widgets/price_tile.dart';
+import 'alerts_screen.dart';
 
-/// Main monitoring dashboard: shows the user's watchlist of currencies
-/// and B3 tickers, plus the fixed Ibovespa/IFIX indices, refreshing
-/// prices automatically every 5 minutes, mirroring the old "monitor"
-/// mode.
+enum _Group { all, travel, b3, crypto, others }
+
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+  const DashboardScreen({super.key, this.fetchCurrency, this.fetchMarket});
+
+  final Future<QuoteSnapshot> Function(String)? fetchCurrency;
+  final Future<QuoteSnapshot> Function(String)? fetchMarket;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -23,21 +28,58 @@ class _DashboardScreenState extends State<DashboardScreen> {
   final _watchlist = WatchlistService();
   final _exchange = ExchangeService();
   final _b3 = B3Service();
-
+  final _cache = QuoteCache();
+  final _quotes = <String, QuoteSnapshot>{};
   List<String> _currencies = [];
   List<String> _stocks = [];
   List<String> _usStocks = [];
-  Map<String, double> _currencyPrices = {};
-  Map<String, double> _stockPrices = {};
+  _Group _group = _Group.all;
   bool _loading = true;
-  DateTime? _lastUpdated;
+  Future<void>? _refreshInFlight;
   Timer? _timer;
+
+  static const _travel = {
+    'USD',
+    'EUR',
+    'JPY',
+    'GBP',
+    'CAD',
+    'AUD',
+    'NZD',
+    'CHF',
+    'CNY',
+    'HKD',
+    'ARS',
+    'CLP',
+    'UYU',
+    'PEN',
+    'COP',
+    'MXN',
+    'KRW',
+    'THB',
+    'SGD',
+    'AED',
+    'ZAR',
+    'PLN',
+    'SEK',
+    'NOK',
+    'DKK',
+    'INR',
+    'TWD',
+    'IDR',
+    'TRY',
+    'BRL',
+  };
+  static const _alertSymbols = {'USD', 'EUR', 'JPY'};
 
   @override
   void initState() {
     super.initState();
-    _bootstrap();
-    _timer = Timer.periodic(const Duration(minutes: 5), (_) => _refreshPrices());
+    unawaited(_refreshPrices());
+    _timer = Timer.periodic(
+      const Duration(minutes: 5),
+      (_) => _refreshPrices(),
+    );
   }
 
   @override
@@ -46,104 +88,99 @@ class _DashboardScreenState extends State<DashboardScreen> {
     super.dispose();
   }
 
-  Future<void> _bootstrap() async {
-    _currencies = await _watchlist.loadCurrencies();
-    _stocks = await _watchlist.loadStocks();
-    _usStocks = await _watchlist.loadUsStocks();
-    await _refreshPrices();
-  }
+  Future<void> _refreshPrices() => _refreshInFlight ??= _readQuotes()
+      .whenComplete(() => _refreshInFlight = null);
 
-  Future<void> _refreshPrices() async {
-    setState(() => _loading = true);
-    final currencyPrices = await _exchange.getAllCurrencyPricesBrl(_currencies);
-    final tickers = [...indexLabels.keys, ..._stocks, ..._usStocks];
-    final stockPrices = await _b3.getAllPricesBrl(tickers);
+  Future<void> _readQuotes() async {
     if (!mounted) return;
-    setState(() {
-      _currencyPrices = currencyPrices;
-      _stockPrices = stockPrices;
-      _loading = false;
-      _lastUpdated = DateTime.now();
-    });
-  }
-
-  Future<void> _addCurrency() async {
-    final code = await _promptForCode(
-      title: 'Adicionar moeda',
-      hint: 'Código (ex: LTC, XRP, DOGE)',
-    );
-    if (code == null || code.isEmpty) return;
     setState(() => _loading = true);
     try {
-      // Validate against the live API before saving.
-      await _exchange.getExchangeRate(code.toUpperCase(), 'BRL');
-      _currencies = await _watchlist.addCurrency(code);
+      final current = await Future.wait([
+        _watchlist.loadCurrencies(),
+        _watchlist.loadStocks(),
+        _watchlist.loadUsStocks(),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _currencies = current[0];
+        _stocks = current[1];
+        _usStocks = current[2];
+      });
     } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Código de moeda inválido ou indisponível.')),
-        );
-      }
+      // Keep the in-memory watchlist if browser storage is blocked.
     }
-    await _refreshPrices();
+    Future<void> read(
+      String key,
+      Future<QuoteSnapshot> Function() fetch,
+    ) async {
+      QuoteSnapshot? quote;
+      try {
+        quote = await fetch();
+        if (quote.observedAt == null) {
+          quote = await _cache.read(key) ?? quote;
+        } else {
+          final previous = await _cache.read(key);
+          if (previous != null &&
+              quote.observedAt!.isBefore(previous.observedAt!)) {
+            quote = previous;
+          } else {
+            await _cache.save(key, quote);
+          }
+        }
+      } catch (_) {
+        quote = await _cache.read(key);
+      }
+      if (!mounted) return;
+      setState(() {
+        if (quote == null) {
+          _quotes.remove(key);
+        } else {
+          _quotes[key] = quote;
+        }
+      });
+    }
+
+    final jobs = <Future<void> Function()>[
+      for (final code in _currencies)
+        () => read(
+          'fx:$code',
+          () =>
+              widget.fetchCurrency?.call(code) ??
+              _exchange.getConversionQuote(code, 'BRL'),
+        ),
+      for (final ticker in {...indexLabels.keys, ..._stocks, ..._usStocks})
+        () => read(
+          'market:$ticker',
+          () => widget.fetchMarket?.call(ticker) ?? _b3.fetchQuote(ticker),
+        ),
+    ];
+    // Avoid flooding the quote providers while keeping slow requests parallel.
+    for (var i = 0; i < jobs.length; i += 4) {
+      if (!mounted) return;
+      await Future.wait(jobs.skip(i).take(4).map((job) => job()));
+    }
+    if (mounted) setState(() => _loading = false);
   }
 
-  Future<void> _addStock() async {
-    final ticker = await _promptForCode(
-      title: 'Adicionar ação/FII da B3',
-      hint: 'Ticker (ex: TAEE11)',
-    );
-    if (ticker == null || ticker.isEmpty) return;
-    setState(() => _loading = true);
-    try {
-      await _b3.fetchPriceBrl(ticker.toUpperCase());
-      _stocks = await _watchlist.addStock(ticker);
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Ticker inválido ou indisponível.')),
-        );
-      }
-    }
-    await _refreshPrices();
-  }
-
-  Future<void> _addUsStock() async {
-    final ticker = await _promptForCode(
-      title: 'Adicionar ação americana',
-      hint: 'Ticker (ex: DIS, KO, NFLX)',
-    );
-    if (ticker == null || ticker.isEmpty) return;
-    setState(() => _loading = true);
-    try {
-      await _b3.fetchPriceBrl(ticker.toUpperCase());
-      _usStocks = await _watchlist.addUsStock(ticker);
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Ticker inválido ou indisponível.')),
-        );
-      }
-    }
-    await _refreshPrices();
-  }
-
-  Future<String?> _promptForCode({required String title, required String hint}) {
-    final controller = TextEditingController();
+  Future<String?> _promptForCode(String title, String hint) async {
+    String value = '';
     return showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(title),
         content: TextField(
-          controller: controller,
+          onChanged: (text) => value = text,
           autofocus: true,
           textCapitalization: TextCapitalization.characters,
           decoration: InputDecoration(hintText: hint),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancelar')),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancelar'),
+          ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            onPressed: () => Navigator.pop(context, value.trim().toUpperCase()),
             child: const Text('Adicionar'),
           ),
         ],
@@ -151,111 +188,312 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Future<void> _removeCurrency(String code) async {
-    _currencies = await _watchlist.removeCurrency(code);
-    setState(() => _currencyPrices.remove(code));
+  Future<void> _add({
+    required String title,
+    required String hint,
+    required bool currency,
+    bool us = false,
+  }) async {
+    final code = await _promptForCode(title, hint);
+    if (code == null || !mounted) return;
+    if (!RegExp(r'^[A-Z0-9][A-Z0-9.-]{0,14}$').hasMatch(code)) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Código inválido.')));
+      return;
+    }
+    try {
+      if (currency) {
+        await _exchange.getConversionQuote(code, 'BRL');
+        final list = await _watchlist.addCurrency(code);
+        if (mounted) setState(() => _currencies = list);
+      } else {
+        await _b3.fetchQuote(code);
+        final list = us
+            ? await _watchlist.addUsStock(code)
+            : await _watchlist.addStock(code);
+        if (mounted) {
+          setState(() {
+            if (us) {
+              _usStocks = list;
+            } else {
+              _stocks = list;
+            }
+          });
+        }
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Código inválido ou cotação indisponível.'),
+          ),
+        );
+      }
+      return;
+    }
+    await _refreshInFlight;
+    await _refreshPrices();
   }
 
-  Future<void> _removeStock(String ticker) async {
-    _stocks = await _watchlist.removeStock(ticker);
-    setState(() => _stockPrices.remove(ticker));
+  Future<void> _remove(
+    String code, {
+    bool currency = false,
+    bool us = false,
+  }) async {
+    final list = currency
+        ? await _watchlist.removeCurrency(code)
+        : us
+        ? await _watchlist.removeUsStock(code)
+        : await _watchlist.removeStock(code);
+    if (!mounted) return;
+    setState(() {
+      if (currency) {
+        _currencies = list;
+      } else if (us) {
+        _usStocks = list;
+      } else {
+        _stocks = list;
+      }
+    });
   }
 
-  Future<void> _removeUsStock(String ticker) async {
-    _usStocks = await _watchlist.removeUsStock(ticker);
-    setState(() => _stockPrices.remove(ticker));
+  void _openAlerts([String? code]) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => Scaffold(
+          appBar: AppBar(title: const Text('Meus alertas')),
+          body: AlertsScreen(initialSymbol: code),
+        ),
+      ),
+    );
+  }
+
+  String? _distance(String symbol, QuoteSnapshot? q) {
+    if (q == null ||
+        q.saved ||
+        q.observedAt == null ||
+        (q.observedAt!.isAfter(
+              DateTime.now().add(const Duration(seconds: 30)),
+            ) ||
+            DateTime.now().difference(q.observedAt!) >
+                const Duration(minutes: 20))) {
+      return null;
+    }
+    final goals = AlertsSession.shared.alerts
+        .where((a) => a.status == 'active' && a.symbol == symbol)
+        .toList();
+    if (goals.isEmpty) return null;
+    goals.sort(
+      (a, b) =>
+          (q.value - a.target).abs().compareTo((q.value - b.target).abs()),
+    );
+    final goal = goals.first;
+    final reached = goal.direction == 'above'
+        ? q.value >= goal.target
+        : q.value <= goal.target;
+    final percent = ((q.value - goal.target).abs() / q.value * 100)
+        .toStringAsFixed(2)
+        .replaceAll('.', ',');
+    return reached
+        ? 'Preço no lado da meta · confira o alerta'
+        : 'Meta mais próxima: $percent% ${goal.direction == 'above' ? 'acima' : 'abaixo'}';
+  }
+
+  Widget _section(
+    BuildContext context,
+    String title,
+    List<Widget> items, [
+    VoidCallback? add,
+  ]) => Padding(
+    padding: const EdgeInsets.only(top: 12),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              if (add != null)
+                IconButton(
+                  tooltip: 'Adicionar a $title',
+                  icon: const Icon(Icons.add_circle_outline),
+                  onPressed: add,
+                ),
+            ],
+          ),
+        ),
+        if (items.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(16),
+            child: Text('Nenhum ativo nesta lista.'),
+          ),
+        ...items,
+      ],
+    ),
+  );
+
+  Widget _fx(String code) {
+    final quote = _quotes['fx:$code'];
+    return PriceTile(
+      code: code,
+      label: _watchlist.currencyLabel(code),
+      price: quote?.value,
+      precision: (quote?.value ?? 1) < 1 ? 4 : 2,
+      quoteDescription: quote?.description,
+      changePercent: quote?.changePercent,
+      extraDetail: _distance(code, quote),
+      loading: _loading && quote == null,
+      onAlert: _alertSymbols.contains(code) ? () => _openAlerts(code) : null,
+      onRemove: () => _remove(code, currency: true),
+    );
+  }
+
+  Widget _market(
+    String ticker,
+    String label, {
+    bool index = false,
+    bool us = false,
+  }) {
+    final quote = _quotes['market:$ticker'];
+    return PriceTile(
+      code: ticker == '^BVSP' ? 'IBOV' : ticker.replaceAll('^', ''),
+      label: label,
+      price: quote?.value,
+      quoteDescription: quote?.description,
+      changePercent: quote?.changePercent,
+      loading: _loading && quote == null,
+      currencyPrefix: index ? null : (us ? 'US\$ ' : 'R\$ '),
+      onRemove: index ? null : () => _remove(ticker, us: us),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    return RefreshIndicator(
-      onRefresh: _refreshPrices,
-      child: ListView(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  _lastUpdated == null
-                      ? 'Atualizando...'
-                      : 'Atualizado às ${_lastUpdated!.hour.toString().padLeft(2, '0')}:${_lastUpdated!.minute.toString().padLeft(2, '0')}',
-                  style: Theme.of(context).textTheme.bodySmall,
+    const names = <_Group, String>{
+      _Group.all: 'Tudo',
+      _Group.travel: 'Viagem',
+      _Group.b3: 'B3',
+      _Group.crypto: 'Cripto',
+      _Group.others: 'EUA e índices',
+    };
+    final travel = _currencies.where(_travel.contains);
+    final crypto = _currencies.where((code) => !_travel.contains(code));
+    return ListenableBuilder(
+      listenable: AlertsSession.shared,
+      builder: (context, _) => RefreshIndicator(
+        onRefresh: _refreshPrices,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Minha lista',
+                      style: Theme.of(context).textTheme.headlineSmall,
+                    ),
+                  ),
+                  if (_loading)
+                    const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  IconButton(
+                    tooltip: 'Atualizar cotações',
+                    onPressed: _loading ? null : _refreshPrices,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                  IconButton(
+                    tooltip: 'Meus alertas',
+                    onPressed: _openAlerts,
+                    icon: const Icon(Icons.notifications_outlined),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  for (final entry in names.entries)
+                    ChoiceChip(
+                      label: Text(entry.value),
+                      selected: _group == entry.key,
+                      onSelected: (_) => setState(() => _group = entry.key),
+                    ),
+                ],
+              ),
+            ),
+            if (_group == _Group.all || _group == _Group.travel)
+              _section(
+                context,
+                'Viagem e câmbio',
+                [for (final code in travel) _fx(code)],
+                () => _add(
+                  title: 'Adicionar moeda',
+                  hint: 'Ex.: EUR ou JPY',
+                  currency: true,
                 ),
-                if (_loading) const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text('Moedas e Criptomoedas', style: Theme.of(context).textTheme.titleMedium),
-                IconButton(icon: const Icon(Icons.add_circle_outline), onPressed: _addCurrency),
-              ],
-            ),
-          ),
-          for (final code in _currencies)
-            PriceTile(
-              code: code,
-              label: _watchlist.currencyLabel(code),
-              price: _currencyPrices[code],
-              loading: _loading && _currencyPrices[code] == null,
-              onRemove: () => _removeCurrency(code),
-            ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Text('Índices', style: Theme.of(context).textTheme.titleMedium),
-          ),
-          for (final entry in indexLabels.entries)
-            PriceTile(
-              code: entry.key == '^BVSP' ? 'IBOV' : entry.key.replaceAll('^', ''),
-              label: entry.value,
-              price: _stockPrices[entry.key],
-              loading: _loading && _stockPrices[entry.key] == null,
-              currencyPrefix: null,
-            ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text('Ações B3', style: Theme.of(context).textTheme.titleMedium),
-                IconButton(icon: const Icon(Icons.add_circle_outline), onPressed: _addStock),
-              ],
-            ),
-          ),
-          for (final ticker in _stocks)
-            PriceTile(
-              code: ticker,
-              label: b3Stocks[ticker]?.name ?? ticker,
-              price: _stockPrices[ticker],
-              loading: _loading && _stockPrices[ticker] == null,
-              onRemove: () => _removeStock(ticker),
-            ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text('Ações S&P 500', style: Theme.of(context).textTheme.titleMedium),
-                IconButton(icon: const Icon(Icons.add_circle_outline), onPressed: _addUsStock),
-              ],
-            ),
-          ),
-          for (final ticker in _usStocks)
-            PriceTile(
-              code: ticker,
-              label: spStocks[ticker]?.name ?? ticker,
-              price: _stockPrices[ticker],
-              loading: _loading && _stockPrices[ticker] == null,
-              onRemove: () => _removeUsStock(ticker),
-              currencyPrefix: 'US\$ ',
-            ),
-          const SizedBox(height: 24),
-        ],
+              ),
+            if (_group == _Group.all || _group == _Group.crypto)
+              _section(
+                context,
+                'Cripto e outras moedas',
+                [for (final code in crypto) _fx(code)],
+                () => _add(
+                  title: 'Adicionar moeda ou cripto',
+                  hint: 'Ex.: BTC ou ETH',
+                  currency: true,
+                ),
+              ),
+            if (_group == _Group.all || _group == _Group.b3)
+              _section(
+                context,
+                'Ativos da B3',
+                [
+                  for (final ticker in _stocks)
+                    _market(ticker, b3Stocks[ticker]?.name ?? ticker),
+                ],
+                () => _add(
+                  title: 'Adicionar ação/FII da B3',
+                  hint: 'Ex.: TAEE11',
+                  currency: false,
+                ),
+              ),
+            if (_group == _Group.all || _group == _Group.others) ...[
+              _section(context, 'Índices', [
+                for (final entry in indexLabels.entries)
+                  _market(entry.key, entry.value, index: true),
+              ]),
+              _section(
+                context,
+                'Ações dos EUA',
+                [
+                  for (final ticker in _usStocks)
+                    _market(ticker, spStocks[ticker]?.name ?? ticker, us: true),
+                ],
+                () => _add(
+                  title: 'Adicionar ação americana',
+                  hint: 'Ex.: AAPL',
+                  currency: false,
+                  us: true,
+                ),
+              ),
+            ],
+            const SizedBox(height: 24),
+          ],
+        ),
       ),
     );
   }
